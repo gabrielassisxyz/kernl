@@ -25,22 +25,12 @@ import (
 // linkBudget reserves that many of the slots for notes reached by an edge from a
 // content hit; config.PlanningConfig owns the value and the curve behind it.
 //
-// excludeID, when non-empty, drops the note being written from the candidates:
-// from the second write of a note onward it is already in the graph, matches
-// its own body, and would otherwise be offered as a link to itself. An empty
-// excludeID excludes nothing, so the first write of a note (which has no id
-// yet) is unaffected.
+// excludeID, when non-empty, is the note being written: the retrieval leaves it
+// out, so it is neither offered as a link to itself nor walked from. An empty
+// excludeID excludes nothing and adds no entity context to the seed.
 func Suggest(ctx context.Context, g *graph.Graph, seed string, limit int, excludeID string, linkBudget int) ([]nodes.LinkCandidate, error) {
 	seed = withEntityContext(ctx, g, seed, excludeID)
-	// One slot over when there is something to exclude, then trimmed back. The
-	// point of dropping the self-candidate is that it was costing a real one;
-	// filtering a list already closed at limit removes the bad link and keeps
-	// the loss, which is half the fix.
-	fetch := limit
-	if excludeID != "" && limit > 0 {
-		fetch = limit + 1
-	}
-	notes, err := planning.BuildContextForLinking(ctx, g, seed, fetch, linkBudget)
+	notes, err := planning.BuildContextForLinking(ctx, g, seed, limit, linkBudget, excludeID)
 	if err != nil {
 		return nil, err
 	}
@@ -55,18 +45,12 @@ func Suggest(ctx context.Context, g *graph.Graph, seed string, limit int, exclud
 		if n.Type != "note" {
 			continue
 		}
-		if excludeID != "" && n.ID == excludeID {
-			continue
-		}
 		out = append(out, nodes.LinkCandidate{
 			ID:      n.ID,
 			Title:   n.Title,
 			Path:    n.Path,
 			Snippet: n.Snippet,
 		})
-	}
-	if limit > 0 && len(out) > limit {
-		out = out[:limit]
 	}
 	return out, nil
 }

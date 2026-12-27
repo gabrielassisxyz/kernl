@@ -121,7 +121,7 @@ func runPlan(configPath string, args []string) error {
 	}
 	build := func(ctx context.Context, seed string, limit int) ([]planning.ContextNote, error) {
 		if pa.forLinking {
-			return planning.BuildContextForLinking(ctx, a.Graph, seed, limit, linkBudget)
+			return planning.BuildContextForLinking(ctx, a.Graph, seed, limit, linkBudget, "")
 		}
 		return planning.BuildContext(ctx, a.Graph, seed, limit)
 	}

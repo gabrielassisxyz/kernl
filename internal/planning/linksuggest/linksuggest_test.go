@@ -322,3 +322,80 @@ func TestSeedWithoutAnEntityIsUnchanged(t *testing.T) {
 		}
 	}
 }
+
+// seedLink joins two notes with the links_to edge the expansion walks.
+func seedLink(t *testing.T, g *graph.Graph, src, dst string) {
+	t.Helper()
+	ctx := context.Background()
+	if err := g.DoWrite(ctx, func(tx *graph.WriteTx) error {
+		_, err := edges.Create(ctx, tx, edges.Edge{
+			Src: src, Dst: dst, Type: edges.EdgeTypeLinksTo,
+		}, nodes.Author{Name: "test"})
+		return err
+	}); err != nil {
+		t.Fatalf("seed link: %v", err)
+	}
+}
+
+// TestSuggestRewriteIsNotOfferedItsOwnNeighbours: a rewrite matches its own body
+// best, and must not be offered what it already links by way of itself.
+func TestSuggestRewriteIsNotOfferedItsOwnNeighbours(t *testing.T) {
+	ctx := context.Background()
+	g := testutil.NewInMemoryTestGraph(t)
+
+	const body = "The zephyr protocol handles retries."
+	self := seedNote(t, g, "Zephyr protocol", body)
+	other := seedNote(t, g, "Zephyr rollout", "The zephyr rollout.")
+	a := seedNote(t, g, "Mount points", "Disks, fstab and nothing else.")
+	b := seedNote(t, g, "Printer queue", "Toner and paper trays.")
+	seedLink(t, g, self, a)
+	seedLink(t, g, self, b)
+
+	got, err := linksuggest.Suggest(ctx, g, body, 8, self, 2)
+	if err != nil {
+		t.Fatalf("Suggest: %v", err)
+	}
+	var ids []string
+	for _, c := range got {
+		ids = append(ids, c.ID)
+	}
+	if !slices.Contains(ids, other) {
+		t.Fatalf("the other content hit must still be offered, got %+v", got)
+	}
+	if slices.Contains(ids, a) || slices.Contains(ids, b) {
+		t.Errorf("a rewrite must not be offered its own neighbours, got %+v", got)
+	}
+}
+
+// TestSuggestExclusionKeepsTheLinkBudget: the retrieval already leaves the note
+// out, so asking it for a spare slot and trimming would cut an edge-reached
+// candidate off the end.
+func TestSuggestExclusionKeepsTheLinkBudget(t *testing.T) {
+	ctx := context.Background()
+	g := testutil.NewInMemoryTestGraph(t)
+
+	const shared = "zephyr retries"
+	self := seedNote(t, g, "Zephyr retries", shared)
+	var neighbours []string
+	for i := 0; i < 8; i++ {
+		hit := seedNote(t, g, fmt.Sprintf("Sibling %d", i), shared)
+		n := seedNote(t, g, fmt.Sprintf("Neighbour %d", i), "disks fstab mount")
+		seedLink(t, g, hit, n)
+		neighbours = append(neighbours, n)
+	}
+
+	const limit, budget = 6, 2
+	got, err := linksuggest.Suggest(ctx, g, shared, limit, self, budget)
+	if err != nil {
+		t.Fatalf("Suggest: %v", err)
+	}
+	var linked int
+	for _, c := range got {
+		if slices.Contains(neighbours, c.ID) {
+			linked++
+		}
+	}
+	if len(got) != limit || linked != budget {
+		t.Errorf("got %d candidates with %d by edge, want %d with %d: %+v", len(got), linked, limit, budget, got)
+	}
+}

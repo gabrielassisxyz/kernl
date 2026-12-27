@@ -731,7 +731,7 @@ func TestLinkingScoringDemotesTheLongDocument(t *testing.T) {
 	if err != nil {
 		t.Fatalf("BuildContext: %v", err)
 	}
-	byLength, err := planning.BuildContextForLinking(ctx, g, seed, 8, 3)
+	byLength, err := planning.BuildContextForLinking(ctx, g, seed, 8, 3, "")
 	if err != nil {
 		t.Fatalf("BuildContextForLinking: %v", err)
 	}
@@ -808,7 +808,7 @@ func TestBuildContextForLinking_ReturnsNotesOnly(t *testing.T) {
 	seedTask(t, g, "Ship zephyr", "The zephyr rollout needs retries measured.", nodes.TaskStatusInProgress)
 	seedProject(t, g, "Zephyr", "Everything zephyr, retries included.", nodes.DefaultProjectStatus)
 
-	notes, err := planning.BuildContextForLinking(ctx, g, "zephyr retries", 8, 3)
+	notes, err := planning.BuildContextForLinking(ctx, g, "zephyr retries", 8, 3, "")
 	if err != nil {
 		t.Fatalf("BuildContextForLinking: %v", err)
 	}
@@ -851,7 +851,7 @@ func TestBuildContextForLinking_CompanionSurvivesItsEntity(t *testing.T) {
 		t.Fatalf("premise broken: planning should return the entity alone, got %+v", byCount)
 	}
 
-	notes, err := planning.BuildContextForLinking(ctx, g, seed, 8, 3)
+	notes, err := planning.BuildContextForLinking(ctx, g, seed, 8, 3, "")
 	if err != nil {
 		t.Fatalf("BuildContextForLinking: %v", err)
 	}
@@ -921,7 +921,7 @@ func TestBuildContextForLinking_EdgeExpansionReachesANoteContentCannot(t *testin
 	neighbour := seedNote(t, g, "Mount points on the workstation", "Disks, fstab and nothing else.")
 	seedLink(t, g, hit, neighbour)
 
-	notes, err := planning.BuildContextForLinking(ctx, g, "zephyr", 8, 3)
+	notes, err := planning.BuildContextForLinking(ctx, g, "zephyr", 8, 3, "")
 	if err != nil {
 		t.Fatalf("BuildContextForLinking: %v", err)
 	}
@@ -961,7 +961,7 @@ func TestBuildContextForLinking_EdgeExpansionSpendsTheContentBudget(t *testing.T
 
 	const limit = 8
 	const budget = 3
-	notes, err := planning.BuildContextForLinking(ctx, g, "zephyr retries", limit, budget)
+	notes, err := planning.BuildContextForLinking(ctx, g, "zephyr retries", limit, budget, "")
 	if err != nil {
 		t.Fatalf("BuildContextForLinking: %v", err)
 	}
@@ -1001,7 +1001,7 @@ func TestBuildContextForLinking_AnUnfillableBudgetCostsNothing(t *testing.T) {
 	}
 
 	const limit = 8
-	notes, err := planning.BuildContextForLinking(ctx, g, "zephyr retries", limit, 3)
+	notes, err := planning.BuildContextForLinking(ctx, g, "zephyr retries", limit, 3, "")
 	if err != nil {
 		t.Fatalf("BuildContextForLinking: %v", err)
 	}
@@ -1072,7 +1072,7 @@ func TestBuildContextForLinking_ABookmarkIsNeverALinkCandidate(t *testing.T) {
 	id := seedBookmark(t, g, "Zephyr retries explained",
 		"A breakdown of how the zephyr protocol handles retries under partition.")
 
-	notes, err := planning.BuildContextForLinking(ctx, g, "zephyr protocol retries partition", 8, 3)
+	notes, err := planning.BuildContextForLinking(ctx, g, "zephyr protocol retries partition", 8, 3, "")
 	if err != nil {
 		t.Fatalf("BuildContextForLinking: %v", err)
 	}
@@ -1113,5 +1113,122 @@ func TestBuildContext_ABookmarkAndItsCompanionShareOneSlot(t *testing.T) {
 	if pair != 1 {
 		t.Fatalf("a bookmark and its companion are one subject and must take one slot, took %d: %+v",
 			pair, notes)
+	}
+}
+
+// TestBuildContextForLinking_TheExcludedNoteSeedsNoExpansion is the rewrite of an
+// existing note: it is the best content match for its own body, so left in it
+// seeds the walk and its own neighbours come back as answers. The call without
+// the exclusion is what proves the graph can produce them at all.
+func TestBuildContextForLinking_TheExcludedNoteSeedsNoExpansion(t *testing.T) {
+	ctx := context.Background()
+	g := testutil.NewInMemoryTestGraph(t)
+
+	self := seedNote(t, g, "Zephyr protocol", "The zephyr protocol handles retries.")
+	a := seedNote(t, g, "Mount points", "Disks, fstab and nothing else.")
+	b := seedNote(t, g, "Printer queue", "Toner and paper trays.")
+	c := seedNote(t, g, "Garden plan", "Tomatoes beside the fence.")
+	d := seedNote(t, g, "Bicycle chain", "Degrease, then oil.")
+	seedLink(t, g, self, a)
+	seedLink(t, g, self, b)
+	seedLink(t, g, c, d)
+
+	excluded, err := planning.BuildContextForLinking(ctx, g, "zephyr", 8, 2, self)
+	if err != nil {
+		t.Fatalf("BuildContextForLinking: %v", err)
+	}
+	for _, n := range excluded {
+		if n.ID == self || n.ID == a || n.ID == b {
+			t.Errorf("neither the excluded note nor what only it reaches may return, got %q via %q", n.Title, n.Via)
+		}
+	}
+
+	included, err := planning.BuildContextForLinking(ctx, g, "zephyr", 8, 2, "")
+	if err != nil {
+		t.Fatalf("BuildContextForLinking: %v", err)
+	}
+	via := map[string]string{}
+	for _, n := range included {
+		via[n.ID] = n.Via
+	}
+	if via[a] != "linked" || via[b] != "linked" {
+		t.Fatalf("without the exclusion both neighbours must arrive by edge, got %+v", included)
+	}
+}
+
+// TestBuildContextForLinking_TheExcludedNoteTakesNoSlot covers both ways in: its
+// own content match, and an edge walked back to it from another hit.
+func TestBuildContextForLinking_TheExcludedNoteTakesNoSlot(t *testing.T) {
+	ctx := context.Background()
+	g := testutil.NewInMemoryTestGraph(t)
+
+	self := seedNote(t, g, "Zephyr retries", "zephyr retries")
+	var others []string
+	for i := 0; i < 3; i++ {
+		others = append(others, seedNote(t, g, fmt.Sprintf("Sibling %d", i), "zephyr retries"))
+	}
+	seedLink(t, g, others[0], self)
+
+	const limit = 3
+	notes, err := planning.BuildContextForLinking(ctx, g, "zephyr retries", limit, 1, self)
+	if err != nil {
+		t.Fatalf("BuildContextForLinking: %v", err)
+	}
+	if len(notes) != limit {
+		t.Errorf("the excluded note must cost no slot, got %d of %d: %+v", len(notes), limit, notes)
+	}
+	for _, n := range notes {
+		if n.ID == self {
+			t.Errorf("the excluded note came back via %q", n.Via)
+		}
+	}
+}
+
+// TestBuildContextForLinking_AnExcludedSeedIDIsNotWalked holds the exclusion on the
+// structural signal too, where the seed is itself a node id.
+func TestBuildContextForLinking_AnExcludedSeedIDIsNotWalked(t *testing.T) {
+	ctx := context.Background()
+	g := testutil.NewInMemoryTestGraph(t)
+
+	self := seedNote(t, g, "Zephyr protocol", "The zephyr protocol handles retries.")
+	neighbour := seedNote(t, g, "Mount points", "Disks, fstab and nothing else.")
+	seedLink(t, g, self, neighbour)
+
+	notes, err := planning.BuildContextForLinking(ctx, g, self, 8, 2, self)
+	if err != nil {
+		t.Fatalf("BuildContextForLinking: %v", err)
+	}
+	for _, n := range notes {
+		if n.ID == neighbour {
+			t.Fatalf("an excluded note must not be walked from, got %+v", notes)
+		}
+	}
+}
+
+// TestBuildContextForLinking_AnExcludedClaimIsNotReturned holds the exclusion on the
+// memory signal, which is appended outside the slot budget.
+func TestBuildContextForLinking_AnExcludedClaimIsNotReturned(t *testing.T) {
+	ctx := context.Background()
+	g := testutil.NewInMemoryTestGraph(t)
+
+	var claim string
+	if err := g.DoWrite(ctx, func(tx *graph.WriteTx) error {
+		var err error
+		claim, err = nodes.CreateMemoryClaim(ctx, tx, nodes.MemoryClaim{
+			Title: "Zephyr claim", Statement: "zephyr retries twice", Confidence: 1.0,
+		}, nodes.Author{Name: "test"})
+		return err
+	}); err != nil {
+		t.Fatalf("seed claim: %v", err)
+	}
+
+	notes, err := planning.BuildContextForLinking(ctx, g, "zephyr retries", 8, 2, claim)
+	if err != nil {
+		t.Fatalf("BuildContextForLinking: %v", err)
+	}
+	for _, n := range notes {
+		if n.ID == claim {
+			t.Fatalf("the excluded id came back via %q", n.Via)
+		}
 	}
 }
