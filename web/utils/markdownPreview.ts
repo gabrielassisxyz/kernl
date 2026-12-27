@@ -20,6 +20,7 @@ import {
   type ViewUpdate,
 } from '@codemirror/view'
 import { syntaxTree } from '@codemirror/language'
+import { isolateHistory } from '@codemirror/commands'
 import type { SyntaxNodeRef } from '@lezer/common'
 
 // A decoration intent emitted by the pure pass. `hide` removes a syntax marker
@@ -38,8 +39,16 @@ export type PreviewKind =
   | 'codeBlock'
   | 'comment'
   | 'tag'
+  // Blockquote lines, one kind per nesting depth (mirroring the heading kinds).
+  // The class pair `cm-md-quote cm-md-quote-<n>` draws one bar per level and
+  // indents the content one step past the deepest bar.
+  | 'quote1' | 'quote2' | 'quote3' | 'quote4' | 'quote5' | 'quote6'
   // Replaces the list marker with a bullet glyph.
   | 'bullet'
+  // Replaces a task item's whole "- [x]" run with a clickable checkbox.
+  | 'task'
+  // Styles a checked task item's text as done (muted, no strike).
+  | 'taskDone'
 
 export interface PreviewSpec {
   from: number
@@ -47,6 +56,9 @@ export interface PreviewSpec {
   kind: PreviewKind
   /** Where a link goes, when it goes anywhere this editor is willing to open. */
   href?: string
+  /** Task checkbox only: the box state, and where the toggled character sits. */
+  checked?: boolean
+  toggleAt?: number
 }
 
 // A link is only clickable when its target is one of the schemes a note is
@@ -93,6 +105,15 @@ const SETEXT_LEVEL: Record<string, PreviewKind> = {
   SetextHeading1: 'h1', SetextHeading2: 'h2',
 }
 
+// The quote bar and indent are drawn per line, one bar per nesting level. The
+// cap is where the eye stops tracking nesting anyway; deeper quotes reuse
+// level 6's look. (Obsidian shows the same plateau.)
+const MAX_QUOTE_DEPTH = 6
+const QUOTE_KIND: Record<number, PreviewKind> = {
+  1: 'quote1', 2: 'quote2', 3: 'quote3',
+  4: 'quote4', 5: 'quote5', 6: 'quote6',
+}
+
 // Whether a node's line is one the cursor is on. Headings/inline marks are
 // single-line in practice, so checking the start line is sufficient and cheap.
 function lineActive(state: EditorState, pos: number, activeLines: Set<number>): boolean {
@@ -127,6 +148,11 @@ export function collectPreviewSpecs(
   // The stretch being walked right now, so a block longer than the screen only
   // decorates the part of itself that is on it.
   let bounds: PreviewRange = ranges[0] ?? { from: 0, to: doc.length }
+  // Blockquote nesting depth per covered line start, deepest wins: a nested
+  // quote's lines sit inside every ancestor quote too, and the line keeps only
+  // the deepest claim so it never carries two depth classes at once. Emitted as
+  // line decorations after the walk, once the depths are final.
+  const quoteDepthByLine = new Map<number, number>()
 
   const style = (from: number, to: number, kind: PreviewKind, href?: string) => {
     if (to <= from) return
@@ -139,6 +165,15 @@ export function collectPreviewSpecs(
   const hide = (from: number, to: number) => {
     if (lineActive(state, from, activeLines)) return
     style(from, to, 'hide')
+  }
+  // The task checkbox spec. Unlike the style kinds it carries widget data: the
+  // box state and the position of the character a click flips inside the
+  // brackets, so the widget can edit the document without re-parsing.
+  const taskSpec = (from: number, to: number, checked: boolean, toggleAt: number) => {
+    const key = `${from}:${to}:task`
+    if (seen.has(key)) return
+    seen.add(key)
+    specs.push({ from, to, kind: 'task', checked, toggleAt })
   }
   // A line decoration is anchored at the line's start with zero width, so it
   // cannot go through style(), which drops empty spans.
@@ -193,9 +228,39 @@ export function collectPreviewSpecs(
       return
     }
 
-    // Fenced and indented code alike. This tints the block; concealing the fence
-    // lines and surfacing the language belong to the pass that can replace a
-    // whole line.
+    // A quote takes over its marker and its border: depth comes from the node's
+    // ancestor chain (counting the node itself), not from `>` characters in the
+    // line text. Every ancestor still covers a nested line, so the map keeps the
+    // deepest claim per line. Not gated on the cursor: the bar stays under the
+    // caret, only the markers on that line come back for editing.
+    if (node.name === 'Blockquote') {
+      let depth = 1
+      for (let p = node.node.parent; p; p = p.parent) {
+        if (p.name === 'Blockquote') depth++
+      }
+      depth = Math.min(depth, MAX_QUOTE_DEPTH)
+      let pos = Math.max(node.from, bounds.from)
+      const end = Math.min(node.to, bounds.to)
+      while (pos <= end) {
+        const docLine = doc.lineAt(pos)
+        if (depth > (quoteDepthByLine.get(docLine.from) ?? 0)) quoteDepthByLine.set(docLine.from, depth)
+        if (docLine.to >= doc.length) break
+        pos = docLine.to + 1
+      }
+      return
+    }
+
+    // `>`, one node per level reached on the line. Concealed like heading hashes,
+    // and released under the cursor so the marker is editable again.
+    if (node.name === 'QuoteMark') {
+      hide(node.from, node.to)
+      return
+    }
+
+    // Fenced and indented code alike: the block tint rides here. What must
+    // replace whole lines - the fence lines and the language label - is owned
+    // by ./codeFencePreview, the StateField side of the two decoration
+    // sources, since block replacements cannot come from a viewport plugin.
     if (node.name === 'FencedCode' || node.name === 'CodeBlock') {
       linesOf(node.from, node.to, 'codeBlock')
       return
@@ -208,9 +273,27 @@ export function collectPreviewSpecs(
     if (node.name === 'ListMark') {
       const marker = doc.sliceString(node.from, node.to)
       if (!BULLET_MARKERS.has(marker)) return
-      // A task keeps its dash until the checkbox that replaces the whole `- [x]`
-      // exists; a bullet in front of one would just be noise beside it.
-      if (node.node.parent?.getChild('Task')) return
+      const task = node.node.parent?.getChild('Task')
+      if (task) {
+        // A task item gets a checkbox over its whole "- [x]" run, dash included:
+        // this is the one that ended the walker's task exception, where a task
+        // kept its raw dash because a bullet beside a checkbox would be noise.
+        // TaskMarker sits under the Task GRANDchild of the ListItem - looking for
+        // it among the direct children finds nothing.
+        const check = task.getChild('TaskMarker')
+        if (!check) return
+        const box = doc.sliceString(check.from + 1, check.to - 1)
+        const checked = box === 'x' || box === 'X'
+        // The checkbox is a marker: it collapses on the cursor line like every
+        // other one here, so the raw `- [x]` shows again for editing.
+        if (!lineActive(state, node.from, activeLines)) {
+          taskSpec(node.from, check.to, checked, check.from + 1)
+        }
+        // A checked item's text reads muted. Styling, so it survives the cursor
+        // arriving - the same bargain every content style in this walker makes.
+        if (checked) style(check.to, doc.lineAt(check.to).to, 'taskDone')
+        return
+      }
       style(node.from, node.to, 'bullet')
       return
     }
@@ -297,6 +380,11 @@ export function collectPreviewSpecs(
     collectObsidianComments(state, tree, range, style)
     collectTags(state, tree, range, style)
   }
+  // Quote lines last: the map holds every covered line at its final depth,
+  // so one line gets exactly one quote decoration. (Decoration.set sorts.)
+  for (const [pos, depth] of quoteDepthByLine) {
+    line(pos, QUOTE_KIND[depth])
+  }
 
   return specs
 }
@@ -369,6 +457,55 @@ class BulletWidget extends WidgetType {
   eq(): boolean { return true }
 }
 
+// The checkbox standing in for a task item's "- [x]" run. Clicking it dispatches
+// ONE transaction flipping the character inside the brackets, so the change hits
+// the document (autosave persists it) and one undo step reverts it - the
+// isolateHistory annotation keeps two quick clicks from merging into a single
+// history event under the 500ms newGroupDelay.
+export class TaskCheckboxWidget extends WidgetType {
+  constructor(
+    readonly checked: boolean,
+    readonly toggleAt: number,
+    readonly editable: boolean,
+  ) { super() }
+
+  toDOM(view?: EditorView): HTMLElement {
+    const wrap = document.createElement('span')
+    wrap.className = 'cm-md-task-check'
+    const box = wrap.appendChild(document.createElement('input'))
+    box.setAttribute('type', 'checkbox')
+    box.checked = this.checked
+    // Reading mode has the document faceted uneditable: the box then only shows
+    // its state, and must never act as a control there.
+    box.disabled = !this.editable
+    // preventDefault on mousedown keeps CodeMirror from moving the caret onto
+    // the line - it skips its handlers once an event is default-prevented - which
+    // would collapse the concealment and destroy this widget mid-click. It also
+    // keeps the browser from pulling focus off the editor.
+    box.addEventListener('mousedown', (event) => event.preventDefault())
+    box.addEventListener('click', (event) => {
+      event.preventDefault()
+      if (!this.editable) return
+      // The model decides the next state; the checkbox only renders it. Unchecking
+      // normalizes to a space, checking writes lowercase x - the same flip GFM
+      // spellings accept. The dispatch re-renders this widget through eq().
+      view?.dispatch({
+        changes: { from: this.toggleAt, to: this.toggleAt + 1, insert: this.checked ? ' ' : 'x' },
+        annotations: isolateHistory.of('full'),
+        userEvent: 'input',
+      })
+    })
+    return wrap
+  }
+
+  // Identical boxes can reuse the DOM; a different state or edit target cannot.
+  eq(other: TaskCheckboxWidget): boolean {
+    return other.checked === this.checked
+      && other.toggleAt === this.toggleAt
+      && other.editable === this.editable
+  }
+}
+
 const bulletDeco = Decoration.replace({ widget: new BulletWidget() })
 
 const KIND_CLASS: Partial<Record<PreviewKind, string>> = {
@@ -380,18 +517,36 @@ const KIND_CLASS: Partial<Record<PreviewKind, string>> = {
   link: 'cm-md-link',
   comment: 'cm-md-comment',
   tag: 'cm-md-tag',
+  taskDone: 'cm-md-task-done',
 }
 
 const LINE_CLASS: Partial<Record<PreviewKind, string>> = {
   rule: 'cm-md-rule',
   codeBlock: 'cm-md-code-block',
+  quote1: 'cm-md-quote cm-md-quote-1',
+  quote2: 'cm-md-quote cm-md-quote-2',
+  quote3: 'cm-md-quote cm-md-quote-3',
+  quote4: 'cm-md-quote cm-md-quote-4',
+  quote5: 'cm-md-quote cm-md-quote-5',
+  quote6: 'cm-md-quote cm-md-quote-6',
 }
 
 const hideDeco = Decoration.replace({})
 
-function specToDecoration(spec: PreviewSpec): Decoration {
+function specToDecoration(spec: PreviewSpec, editable: boolean): Decoration {
   if (spec.kind === 'hide') return hideDeco
   if (spec.kind === 'bullet') return bulletDeco
+  if (spec.kind === 'task') {
+    return Decoration.replace({
+      widget: new TaskCheckboxWidget(
+        spec.checked === true,
+        // The collector always sets toggleAt on 'task' specs; the fields are
+        // optional in the shared interface only so the other kinds omit them.
+        spec.toggleAt ?? spec.from,
+        editable,
+      ),
+    })
+  }
   const lineClass = LINE_CLASS[spec.kind]
   if (lineClass) return Decoration.line({ class: lineClass })
   const cls = KIND_CLASS[spec.kind] ?? ''
@@ -412,11 +567,14 @@ export function previewDecorations(
 ): DecorationSet {
   const activeLines = reveal ? computeActiveLines(state) : new Set<number>()
   const specs = collectPreviewSpecs(state, activeLines, ranges)
+  // The document's editability reaches the widget through the spec: in reading
+  // mode it renders disabled and a click must not change the document.
+  const editable = state.facet(EditorView.editable)
   // sort=true is not optional. Specs come out of a tree walk, and a heading emits
   // a mark and a replace starting at the SAME offset - which RangeSet orders by
   // startSide, not by `from`. Sorting on `from` alone throws "Ranges must be added
   // sorted", the plugin is dropped whole, and the note renders as raw markdown.
-  return Decoration.set(specs.map((s) => specToDecoration(s).range(s.from, s.to)), true)
+  return Decoration.set(specs.map((s) => specToDecoration(s, editable).range(s.from, s.to)), true)
 }
 
 function livePreviewPlugin(reveal: boolean) {
@@ -486,6 +644,64 @@ export const livePreviewTheme = EditorView.theme({
   '.cm-md-link--live': { cursor: 'pointer' },
   '.cm-md-link--live:hover': { color: 'var(--color-primary)' },
 
+  // A quote is drawn by its line: one bar and one indent step per nesting
+  // level, the way the marker characters used to do it, so hiding the `>` run
+  // leaves the shape behind instead of flattening the paragraph. The bar is the
+  // border token, the same one the rule uses - a quote is a divider, not an
+  // accent. Level 1 is the border plus a single step's clearance; each deeper
+  // level adds one background bar one 12px step further in and clears it, so a
+  // nested pair reads as two borders side by side (`borderLeft` is level 1,
+  // padding = depth * step - bar).
+  '.cm-md-quote': {
+    borderLeft: '3px solid var(--color-border-default)',
+    paddingLeft: '9px',
+  },
+  '.cm-md-quote-2': {
+    paddingLeft: '21px',
+    backgroundImage: 'linear-gradient(var(--color-border-default), var(--color-border-default))',
+    backgroundSize: '3px 100%',
+    backgroundPosition: '12px 0',
+    backgroundRepeat: 'no-repeat',
+  },
+  '.cm-md-quote-3': {
+    paddingLeft: '33px',
+    backgroundImage: 'linear-gradient(var(--color-border-default), var(--color-border-default)), '
+      + 'linear-gradient(var(--color-border-default), var(--color-border-default))',
+    backgroundSize: '3px 100%',
+    backgroundPosition: '12px 0, 24px 0',
+    backgroundRepeat: 'no-repeat',
+  },
+  '.cm-md-quote-4': {
+    paddingLeft: '45px',
+    backgroundImage: 'linear-gradient(var(--color-border-default), var(--color-border-default)), '
+      + 'linear-gradient(var(--color-border-default), var(--color-border-default)), '
+      + 'linear-gradient(var(--color-border-default), var(--color-border-default))',
+    backgroundSize: '3px 100%',
+    backgroundPosition: '12px 0, 24px 0, 36px 0',
+    backgroundRepeat: 'no-repeat',
+  },
+  '.cm-md-quote-5': {
+    paddingLeft: '57px',
+    backgroundImage: 'linear-gradient(var(--color-border-default), var(--color-border-default)), '
+      + 'linear-gradient(var(--color-border-default), var(--color-border-default)), '
+      + 'linear-gradient(var(--color-border-default), var(--color-border-default)), '
+      + 'linear-gradient(var(--color-border-default), var(--color-border-default))',
+    backgroundSize: '3px 100%',
+    backgroundPosition: '12px 0, 24px 0, 36px 0, 48px 0',
+    backgroundRepeat: 'no-repeat',
+  },
+  '.cm-md-quote-6': {
+    paddingLeft: '69px',
+    backgroundImage: 'linear-gradient(var(--color-border-default), var(--color-border-default)), '
+      + 'linear-gradient(var(--color-border-default), var(--color-border-default)), '
+      + 'linear-gradient(var(--color-border-default), var(--color-border-default)), '
+      + 'linear-gradient(var(--color-border-default), var(--color-border-default)), '
+      + 'linear-gradient(var(--color-border-default), var(--color-border-default))',
+    backgroundSize: '3px 100%',
+    backgroundPosition: '12px 0, 24px 0, 36px 0, 48px 0, 60px 0',
+    backgroundRepeat: 'no-repeat',
+  },
+
   // A rule is drawn by the line, not by its characters, so the `---` can be
   // concealed without the line collapsing to nothing. 1px: DESIGN.md forbids
   // heavier rules, and a separator that announces itself stops separating.
@@ -514,6 +730,30 @@ export const livePreviewTheme = EditorView.theme({
   // The glyph sits where the marker was, so nothing reflows when a line becomes
   // a list item. Muted, because a bullet is punctuation for the eye.
   '.cm-md-bullet': {
+    color: 'var(--color-text-muted)',
+  },
+
+  // A native checkbox tinted with the muted token: the box and the done text are
+  // one quiet signal, and the browser's default accent blue would break the
+  // neutral palette (DESIGN.md: no rainbow). Sized to the text so the line's
+  // rhythm holds.
+  '.cm-md-task-check': {
+    display: 'inline-block',
+  },
+  '.cm-md-task-check input': {
+    width: '0.95em',
+    height: '0.95em',
+    verticalAlign: '-0.1em',
+    accentColor: 'var(--color-text-muted)',
+    cursor: 'pointer',
+  },
+  '.cm-md-task-check input:disabled': {
+    cursor: 'default',
+  },
+  // A checked task reads as done at the same muted tone the strikethrough was
+  // moved to (too faint there). No line-through: the checkbox already carries
+  // the state, striking the text would say it twice.
+  '.cm-md-task-done': {
     color: 'var(--color-text-muted)',
   },
 
