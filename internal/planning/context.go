@@ -181,7 +181,7 @@ const snippetLen = 240
 // one seam where a note is retrieved as knowledge, rather than at each caller  -
 // the rule is a property of the note, not of who is asking.
 func BuildContext(ctx context.Context, g *graph.Graph, seed string, limit int) ([]ContextNote, error) {
-	return buildContext(ctx, g, seed, limit, scoringFor(seed), contextTypes, 0)
+	return buildContext(ctx, g, seed, limit, scoringFor(seed), contextTypes, 0, "")
 }
 
 // BuildContextForLinking is BuildContext narrowed to what a wikilink can point
@@ -196,8 +196,15 @@ func BuildContext(ctx context.Context, g *graph.Graph, seed string, limit int) (
 // linkBudget is how many slots are reserved for the edge expansion; see
 // config.PlanningConfig, which owns the value, the curve it was measured on and
 // the warning against changing it without taking a reading.
-func BuildContextForLinking(ctx context.Context, g *graph.Graph, seed string, limit int, linkBudget int) ([]ContextNote, error) {
-	return buildContext(ctx, g, seed, limit, scoreByLengthNormalizedRank, linkTypes, linkBudget)
+//
+// excludeID names the node being linked from, empty for none. It has to be left
+// out here rather than filtered by the caller: it is the best match for its own
+// body, so by the time results exist it has already seeded the expansion with its
+// own neighbours.
+//
+//	notes, err := BuildContextForLinking(ctx, g, note.Body, 8, 3, note.ID)
+func BuildContextForLinking(ctx context.Context, g *graph.Graph, seed string, limit int, linkBudget int, excludeID string) ([]ContextNote, error) {
+	return buildContext(ctx, g, seed, limit, scoreByLengthNormalizedRank, linkTypes, linkBudget, excludeID)
 }
 
 // proseSeedTerms is the query width above which a seed is treated as a document
@@ -326,7 +333,7 @@ func termScore(how scoring, rank float64) float64 {
 	return 1
 }
 
-func buildContext(ctx context.Context, g *graph.Graph, seed string, limit int, how scoring, types []string, linked int) ([]ContextNote, error) {
+func buildContext(ctx context.Context, g *graph.Graph, seed string, limit int, how scoring, types []string, linked int, excludeID string) ([]ContextNote, error) {
 	if limit <= 0 {
 		limit = 8
 	}
@@ -336,7 +343,9 @@ func buildContext(ctx context.Context, g *graph.Graph, seed string, limit int, h
 	}
 
 	out := make([]ContextNote, 0, limit)
-	seen := map[string]bool{}
+	// Marked seen from the start, so no signal below can give it a slot or walk
+	// out from it. No node has an empty id, so "" excludes nothing.
+	seen := map[string]bool{excludeID: true}
 
 	err := g.DoRead(ctx, func(tx *graph.ReadTx) error {
 		// 1. Content signal. search.Search treats its argument as an exact
@@ -542,7 +551,7 @@ func buildContext(ctx context.Context, g *graph.Graph, seed string, limit int, h
 		out = append(out, expanded...)
 
 		// 2. Structural signal: if the seed is a node id, fold in its neighbours.
-		if isNodeID(tx, seed) {
+		if seed != excludeID && isNodeID(tx, seed) {
 			ids, err := relate.RelatedTo(ctx, tx, seed, limit)
 			if err != nil {
 				return fmt.Errorf("planning: relate: %w", err)
@@ -591,6 +600,9 @@ func buildContext(ctx context.Context, g *graph.Graph, seed string, limit int, h
 			return fmt.Errorf("planning: claims: %w", err)
 		}
 		for _, c := range claims {
+			if seen[c.ID] {
+				continue
+			}
 			out = append(out, ContextNote{
 				ID: c.ID, Title: c.Title, Snippet: truncateSnippet(c.Statement), Via: "claim",
 				Type: "memory_claim",
