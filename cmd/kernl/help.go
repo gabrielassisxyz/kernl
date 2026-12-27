@@ -346,7 +346,7 @@ Example:
 	{
 		Name:    "plan",
 		Summary: "Alias for kernl search (retained for compatibility)",
-		Usage:   "kernl plan [--json] [--limit <n>] [--for-linking] [--link-budget <n>] <topic>",
+		Usage:   "kernl plan [--json] [--limit <n>] [--for-linking] [--link-budget <n>] [--exclude <id>] <topic>",
 		Details: `Retained for compatibility; use kernl search instead - the two are
 the same verb. Run 'kernl search --help' for the flags.`,
 	},
