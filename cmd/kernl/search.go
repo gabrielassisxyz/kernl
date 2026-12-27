@@ -24,6 +24,9 @@ type planArgs struct {
 	// wants; a value is how the curve gets swept without editing the config and
 	// restarting anything.
 	linkBudget *int
+	// excludeID is the note the seed text belongs to, so linking retrieval does
+	// not offer it, or what it already links to, back to itself.
+	excludeID string
 }
 
 // parsePlanArgs turns the plan verb's args into planArgs. The limit defaults
@@ -70,12 +73,23 @@ func parsePlanArgs(args []string) (planArgs, error) {
 				return p, usagef("KERNL DISPATCH FAILURE: --link-budget %d leaves no slot for the content hits it walks out from (limit %d)", n, p.limit)
 			}
 			p.linkBudget = &n
+		case arg == "--exclude":
+			if i+1 >= len(args) || args[i+1] == "" || strings.HasPrefix(args[i+1], "-") {
+				return p, usagef("KERNL DISPATCH FAILURE: --exclude requires a value - run: kernl search --help")
+			}
+			i++
+			p.excludeID = args[i]
 		case strings.HasPrefix(arg, "-"):
-			return p, usagef("KERNL DISPATCH FAILURE: unknown search flag %q%s - valid: --json, --limit <n>, --for-linking, --link-budget <n>",
-				arg, didYouMean(arg, []string{"--json", "--limit", "--for-linking", "--link-budget"}))
+			return p, usagef("KERNL DISPATCH FAILURE: unknown search flag %q%s - valid: --json, --limit <n>, --for-linking, --link-budget <n>, --exclude <id>",
+				arg, didYouMean(arg, []string{"--json", "--limit", "--for-linking", "--link-budget", "--exclude"}))
 		default:
 			topicWords = append(topicWords, arg)
 		}
+	}
+	// Decided after the loop so that flag order cannot matter. Refused rather
+	// than ignored: the question path would return the note the caller excluded.
+	if p.excludeID != "" && !p.forLinking {
+		return p, usagef("KERNL DISPATCH FAILURE: --exclude requires --for-linking - add --for-linking or drop --exclude")
 	}
 	p.topic = strings.Join(topicWords, " ")
 	return p, nil
@@ -121,7 +135,7 @@ func runPlan(configPath string, args []string) error {
 	}
 	build := func(ctx context.Context, seed string, limit int) ([]planning.ContextNote, error) {
 		if pa.forLinking {
-			return planning.BuildContextForLinking(ctx, a.Graph, seed, limit, linkBudget, "")
+			return planning.BuildContextForLinking(ctx, a.Graph, seed, limit, linkBudget, pa.excludeID)
 		}
 		return planning.BuildContext(ctx, a.Graph, seed, limit)
 	}

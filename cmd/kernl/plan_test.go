@@ -1,10 +1,15 @@
 package main
 
 import (
+	"context"
 	"encoding/json"
+	"os"
+	"path/filepath"
 	"strings"
 	"testing"
 
+	"github.com/gabrielassisxyz/kernl/internal/graph"
+	"github.com/gabrielassisxyz/kernl/internal/graph/nodes"
 	"github.com/gabrielassisxyz/kernl/internal/planning"
 )
 
@@ -49,6 +54,123 @@ func TestParsePlanArgsLimit(t *testing.T) {
 			}
 		})
 	}
+}
+
+// TestParsePlanArgsExclude pins the --exclude flag contract. The refusal
+// without --for-linking is checked in both positions relative to the other
+// flags, because the answer must not depend on the order they are typed in.
+func TestParsePlanArgsExclude(t *testing.T) {
+	cases := []struct {
+		name     string
+		args     []string
+		wantErrs []string
+	}{
+		{name: "before limit", args: []string{"--exclude", "note-1", "--limit", "9", "--for-linking", "caching"}},
+		{name: "after limit", args: []string{"--for-linking", "--limit", "9", "--exclude", "note-1", "caching"}},
+		{name: "without for-linking", args: []string{"--exclude", "note-1", "--limit", "9", "caching"},
+			wantErrs: []string{"--exclude requires --for-linking"}},
+		{name: "missing value at end", args: []string{"--for-linking", "caching", "--exclude"},
+			wantErrs: []string{"--exclude requires a value", "--help"}},
+		{name: "missing value before a flag", args: []string{"--for-linking", "--exclude", "--json", "caching"},
+			wantErrs: []string{"--exclude requires a value", "--help"}},
+		{name: "empty value", args: []string{"--for-linking", "--exclude", "", "caching"},
+			wantErrs: []string{"--exclude requires a value", "--help"}},
+	}
+	for _, c := range cases {
+		t.Run(c.name, func(t *testing.T) {
+			pa, err := parsePlanArgs(c.args)
+			if len(c.wantErrs) > 0 {
+				if err == nil {
+					t.Fatalf("parsePlanArgs(%q) = %+v, want error containing %q", c.args, pa, c.wantErrs)
+				}
+				for _, want := range c.wantErrs {
+					if !strings.Contains(err.Error(), want) {
+						t.Errorf("parsePlanArgs(%q) error = %q, want it to contain %q", c.args, err, want)
+					}
+				}
+				if code := exitCode(err); code != 2 {
+					t.Errorf("parsePlanArgs(%q) exit code = %d, want 2 (usage)", c.args, code)
+				}
+				return
+			}
+			if err != nil {
+				t.Fatalf("parsePlanArgs(%q) unexpected error: %v", c.args, err)
+			}
+			if pa.excludeID != "note-1" || pa.limit != 9 || pa.topic != "caching" {
+				t.Errorf("parsePlanArgs(%q) = excludeID %q, limit %d, topic %q; want note-1, 9, caching",
+					c.args, pa.excludeID, pa.limit, pa.topic)
+			}
+		})
+	}
+}
+
+// TestPlanExcludeReachesTheLinkingRetrieval guards the hand-off the parse cases
+// cannot see: an id that is parsed and then dropped would pass all of them.
+func TestPlanExcludeReachesTheLinkingRetrieval(t *testing.T) {
+	dir := t.TempDir()
+	t.Setenv("HOME", dir)
+	cfgPath := filepath.Join(dir, "kernl.yaml")
+	cfg := `settings:
+  agents:
+    dummy:
+      command: dummy
+registry:
+  repos:
+    - path: ` + dir + `
+      memoryManager: br
+vault:
+  root: ` + dir + `
+`
+	if err := os.WriteFile(cfgPath, []byte(cfg), 0o644); err != nil {
+		t.Fatal(err)
+	}
+	excluded := seedPlanNotes(t, filepath.Join(dir, ".kernl-graph.db"), "Quicksilver Cache", "Quicksilver Tokens")[0]
+
+	ids := func(args ...string) map[string]bool {
+		out := captureStdout(t, func() error { return runPlan(cfgPath, append(args, "quicksilver")) })
+		var got planOutput
+		if err := json.Unmarshal([]byte(out), &got); err != nil {
+			t.Fatalf("unmarshal %q: %v", out, err)
+		}
+		found := map[string]bool{}
+		for _, n := range got.Notes {
+			found[n.ID] = true
+		}
+		return found
+	}
+	if before := ids("--json", "--for-linking"); !before[excluded] || len(before) != 2 {
+		t.Fatalf("without --exclude got %v, want both notes including %s", before, excluded)
+	}
+	if after := ids("--json", "--for-linking", "--exclude", excluded); after[excluded] || len(after) != 1 {
+		t.Errorf("with --exclude %s got %v, want only the other note", excluded, after)
+	}
+}
+
+// seedPlanNotes writes one note per title into a fresh graph database and
+// returns their ids, closing the graph so the verb under test can open it.
+func seedPlanNotes(t *testing.T, dbPath string, titles ...string) []string {
+	t.Helper()
+	ctx := context.Background()
+	g, err := graph.Open(ctx, graph.Config{Path: dbPath})
+	if err != nil {
+		t.Fatal(err)
+	}
+	defer g.Close()
+	var ids []string
+	err = g.DoWrite(ctx, func(tx *graph.WriteTx) error {
+		for _, title := range titles {
+			id, err := nodes.CreateNote(ctx, tx, nodes.Note{Title: title, Body: title}, nodes.Author{Name: "test"})
+			if err != nil {
+				return err
+			}
+			ids = append(ids, id)
+		}
+		return nil
+	})
+	if err != nil {
+		t.Fatal(err)
+	}
+	return ids
 }
 
 // TestPlanJSONClaimPathIsNull pins the null convention at the wire: a claim has
